@@ -1,0 +1,9 @@
+# FFXIV の天候計算（MIT License / karashiiro）
+# https://github.com/karashiiro/ffxivweather-py
+ffxivweather>=1.0.14
+
+# Discord API クライアント（MIT License / Rapptz）
+discord.py>=2.4.0
+
+# .env からの設定読み込み
+python-dotenv>=1.0.0

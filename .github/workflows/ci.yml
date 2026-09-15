@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Byte-compile
+        run: python -m compileall -q eureka_nm_bot.py
+
+      # 依存ライブラリの API 変更で通知が壊れていないかを確認する
+      - name: Dry run
+        run: python eureka_nm_bot.py --dry-run --at "2026-09-15 09:00" | tee /dev/stderr | grep -q "カニ"

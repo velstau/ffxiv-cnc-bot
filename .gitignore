@@ -1,0 +1,20 @@
+# 機密情報
+.env
+
+# 実行ログ（内部パスやセッションIDを含むため公開しない）
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# エディタ
+.vscode/
+.idea/
+.DS_Store
