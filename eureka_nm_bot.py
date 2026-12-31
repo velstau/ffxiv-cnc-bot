@@ -8,7 +8,7 @@ FFXIV の天候は時刻から決定論的に算出できるため、天候ト�
 天候の計算には ffxivweather (MIT / karashiiro) を使用している。
 
 使い方:
-    python eureka_nm_bot.py                       # Bot として常駐
+    python eureka_nm_bot.py                       # webhook 設定時は 1 回投稿して終了、なければ Bot として常駐
     python eureka_nm_bot.py --dry-run             # Discord へ接続せず標準出力へ
     python eureka_nm_bot.py --dry-run --at "2026-09-15 09:00"
 """
@@ -16,6 +16,7 @@ FFXIV の天候は時刻から決定論的に算出できるため、天候ト�
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import os
 import sys
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import discord
 from discord.ext import tasks
 from dotenv import load_dotenv
@@ -202,14 +204,16 @@ def build_report(now: datetime) -> tuple[str, str]:
 
 @dataclass(frozen=True)
 class Settings:
-    token: str
-    channel_id: int
     post_at: time
+    webhook_url: str = ""  #: 指定時は常駐せず、webhook で 1 回投稿して終了する
+    token: str = ""
+    channel_id: int = 0
 
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv()
 
+        webhook_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
         token = os.getenv("DISCORD_TOKEN", "").strip()
         channel_id = os.getenv("DISCORD_CHANNEL_ID", "").strip()
         post_at = os.getenv("POST_AT", "09:00").strip()
@@ -219,12 +223,12 @@ class Settings:
             for name, value in (("DISCORD_TOKEN", token), ("DISCORD_CHANNEL_ID", channel_id))
             if not value
         ]
-        if missing:
+        if missing and not webhook_url:
             raise SystemExit(
-                f"環境変数 {', '.join(missing)} が未設定です。"
+                f"環境変数 {', '.join(missing)} が未設定です（DISCORD_WEBHOOK_URL を設定すれば不要）。"
                 " .env.example をコピーして .env を作成してください。"
             )
-        if not channel_id.isdigit():
+        if not webhook_url and not channel_id.isdigit():
             raise SystemExit(f"DISCORD_CHANNEL_ID は数値で指定してください: {channel_id!r}")
         try:
             hour, minute = (int(part) for part in post_at.split(":"))
@@ -232,7 +236,9 @@ class Settings:
         except ValueError:
             raise SystemExit(f"POST_AT は HH:MM 形式で指定してください: {post_at!r}") from None
 
-        return cls(token=token, channel_id=int(channel_id), post_at=parsed_post_at)
+        if webhook_url:
+            return cls(post_at=parsed_post_at, webhook_url=webhook_url)
+        return cls(post_at=parsed_post_at, token=token, channel_id=int(channel_id))
 
 
 # --------------------------------------------------------------------------
@@ -271,6 +277,24 @@ def create_bot(settings: Settings) -> discord.Client:
             post_daily_report.start()
 
     return client
+
+
+# --------------------------------------------------------------------------
+# Webhook
+# --------------------------------------------------------------------------
+
+
+async def post_once(webhook_url: str) -> None:
+    """Bot としてログインせず、webhook で本日分を 1 回だけ投稿する。"""
+    message, macro = build_report(datetime.now(JST))
+    async with aiohttp.ClientSession() as session:
+        try:
+            webhook = discord.Webhook.from_url(webhook_url, session=session)
+        except ValueError:
+            raise SystemExit("DISCORD_WEBHOOK_URL の形式が正しくありません") from None
+        await webhook.send(message, wait=True)
+        await webhook.send(macro, wait=True)
+    log.info("webhook で本日分を投稿しました")
 
 
 # --------------------------------------------------------------------------
@@ -320,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--at は --dry-run と併用してください")
 
     settings = Settings.from_env()
+    if settings.webhook_url:
+        asyncio.run(post_once(settings.webhook_url))
+        return 0
     create_bot(settings).run(settings.token, log_handler=None)
     return 0
 

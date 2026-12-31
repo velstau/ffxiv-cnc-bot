@@ -113,7 +113,18 @@ python3 eureka_nm_bot.py --dry-run --at "2026-09-15 09:00" # 指定日で試す
 
 `--dry-run` は `.env` もトークンも不要です。まずこれで出力を確認してください。
 
-### 常駐させる
+### webhook で毎日 1 回投稿する（常駐なし）
+
+`.env` に `DISCORD_WEBHOOK_URL` を設定すると、1 回投稿して終了します。時刻は cron で決めます。
+
+```cron
+0 9 * * * cd /path/to/ffxiv-cnc-bot && /usr/bin/python3 eureka_nm_bot.py >> logs/cron.log 2>&1
+```
+
+### Bot として常駐させる
+
+`DISCORD_WEBHOOK_URL` を設定しない場合の動かし方です。
+
 
 ```bash
 python3 eureka_nm_bot.py
@@ -157,8 +168,9 @@ loginctl enable-linger $USER              # ログアウト後も動かす場合
 
 | 変数 | 必須 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `DISCORD_TOKEN` | ✅ | — | Bot トークン |
-| `DISCORD_CHANNEL_ID` | ✅ | — | 通知先チャンネルの ID（数値） |
+| `DISCORD_WEBHOOK_URL` | ※ | — | webhook の URL。設定すると Bot を作らずに 1 回投稿して終了する。下の 2 つと `POST_AT` は不要 |
+| `DISCORD_TOKEN` | ※ | — | Bot トークン（webhook を使わない場合は必須） |
+| `DISCORD_CHANNEL_ID` | ※ | — | 通知先チャンネルの ID（数値。webhook を使わない場合は必須） |
 | `POST_AT` | | `09:00` | 投稿時刻（JST, `HH:MM`） |
 | `LOG_LEVEL` | | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 
