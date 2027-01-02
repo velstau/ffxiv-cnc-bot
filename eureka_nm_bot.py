@@ -20,8 +20,10 @@ import asyncio
 import logging
 import os
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from enum import Enum
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -46,8 +48,8 @@ ZONE = "Eureka Pagos"
 #: 1日の区切り。この時刻を起点に翌日の同時刻までを1日分として扱う
 DAY_START = time(6, 0)
 
-#: 1日の終わり。DAY_START の 1 分前
-DAY_END = (datetime.min.replace(hour=DAY_START.hour, minute=DAY_START.minute) - timedelta(minutes=1)).time()
+#: 天候の切り替わり間隔（23分20秒）
+WEATHER_PERIOD = timedelta(seconds=ffxivweather.forecaster.WEATHER_PERIOD)
 
 #: 取得する天候エントリ数。1 エントリ = 23分20秒なので 63 件で約 24.5 時間分
 FORECAST_COUNT = 63
@@ -57,9 +59,6 @@ CONFIRMED_INTERVAL = timedelta(hours=2)
 
 #: 確定ではないが湧く可能性が高いとみなす経過時間の下限
 LIKELY_INTERVAL = timedelta(hours=1, minutes=54)
-
-#: 一覧表示でモンスター名を揃えるための桁数（全角スペース埋め）
-NAME_WIDTH = 4
 
 #: FFXIV のマクロは 15 行までのため、/alarm clear を除いた残り 14 行が上限
 MAX_ALARM_LINES = 14
@@ -78,31 +77,37 @@ class NmSpec:
 
     name: str        #: 通知・マクロで使う短縮名
     full_name: str   #: 正式名称（ドキュメント用）
-
-    @property
-    def label(self) -> str:
-        """一覧表示用に全角スペースで幅を揃えた名前。"""
-        return self.name.ljust(NAME_WIDTH, "　")
+    weather: str     #: 通知用の天候名とアイコン
 
 
 #: 天候（ffxivweather の英語名）と NM の対応
 NM_BY_WEATHER: dict[str, NmSpec] = {
-    "Fog": NmSpec(name="カニ", full_name="キング・アースロ / King Arthro"),
-    "Blizzards": NmSpec(name="キャシー", full_name="コピーキャット・キャシー / Copycat Cassie"),
+    "Fog": NmSpec(name="カニ", full_name="キング・アースロ / King Arthro", weather="🌫️ 霧"),
+    "Blizzards": NmSpec(name="キャシー", full_name="コピーキャット・キャシー / Copycat Cassie", weather="❄️ 吹雪"),
 }
+
+
+class SpawnStatus(Enum):
+    CONFIRMED = "🟢"
+    LIKELY = "🟡"
+    WEATHER_ONLY = "⚪"
 
 
 @dataclass(frozen=True)
 class SpawnWindow:
-    """湧かせ可能と判定された時間帯。"""
+    """対象天候の1枠。湧かせ候補に入らない枠も一覧には載せる。"""
 
     nm: NmSpec
     start: datetime  #: 天候の開始時刻（JST）
-    confirmed: bool  #: True なら確定（前回から2時間以上経過）
+    status: SpawnStatus
 
     @property
-    def symbol(self) -> str:
-        return "\U0001f7e2" if self.confirmed else "\U0001f7e1"
+    def is_candidate(self) -> bool:
+        return self.status != SpawnStatus.WEATHER_ONLY
+
+    @property
+    def end(self) -> datetime:
+        return self.start + WEATHER_PERIOD
 
 
 # --------------------------------------------------------------------------
@@ -111,13 +116,9 @@ class SpawnWindow:
 
 
 def find_spawn_windows(now: datetime) -> list[SpawnWindow]:
-    """now を含む「1日」（DAY_START 起点）の湧かせ可能時間帯を列挙する。
-
-    同じ NM は前回の湧かせから CONFIRMED_INTERVAL 経過するまで再度湧かせられ
-    ないため、「直前に湧かせた時刻」を更新しながら前方向に走査する。起点は
-    その日の DAY_START とする（前日の状況は考慮しない）。
-    """
+    """指定日の DAY_START から翌日の同時刻までに重なる霧・吹雪を列挙する。"""
     day_start = datetime.combine(now.astimezone(JST).date(), DAY_START, tzinfo=JST)
+    day_end = day_start + timedelta(days=1)
 
     # ffxivweather の initial_offset は「ライブラリが呼び出し時点で取り直す現在時刻
     # からの秒数」として解釈されるため、now ではなく実時刻との差分を渡す。
@@ -133,7 +134,7 @@ def find_spawn_windows(now: datetime) -> list[SpawnWindow]:
         lang=LangKind.EN,
     )
 
-    last_spawn = {weather: day_start for weather in NM_BY_WEATHER}
+    last_candidate = {weather: day_start for weather in NM_BY_WEATHER}
     windows: list[SpawnWindow] = []
 
     for weather, start_time in forecast:
@@ -143,34 +144,71 @@ def find_spawn_windows(now: datetime) -> list[SpawnWindow]:
             continue
 
         # ffxivweather が返すのは naive な UTC 時刻
-        start_jst = start_time.replace(tzinfo=timezone.utc).astimezone(JST)
-        elapsed = start_jst - last_spawn[weather_name]
-        if elapsed < LIKELY_INTERVAL:
+        start_jst = start_time.replace(tzinfo=timezone.utc, microsecond=0).astimezone(JST)
+        if start_jst >= day_end or start_jst + WEATHER_PERIOD <= day_start:
             continue
 
-        windows.append(SpawnWindow(nm=nm, start=start_jst, confirmed=elapsed >= CONFIRMED_INTERVAL))
-        last_spawn[weather_name] = start_jst
+        elapsed = start_jst - last_candidate[weather_name]
+        if elapsed >= CONFIRMED_INTERVAL:
+            status = SpawnStatus.CONFIRMED
+        elif elapsed >= LIKELY_INTERVAL:
+            status = SpawnStatus.LIKELY
+        else:
+            status = SpawnStatus.WEATHER_ONLY
+
+        window = SpawnWindow(nm=nm, start=start_jst, status=status)
+        windows.append(window)
+        # 天候だけの枠で次の候補の判定を遅らせない。
+        if window.is_candidate:
+            last_candidate[weather_name] = start_jst
 
     return windows
 
 
-def build_message(windows: list[SpawnWindow]) -> str:
-    """湧き時刻の一覧メッセージを組み立てる。"""
+def _date_label(day: datetime) -> str:
+    return f"{day.month}/{day.day}（{'月火水木金土日'[day.weekday()]}）"
+
+
+def _interval_label(interval: timedelta) -> str:
+    hours, minutes = divmod(interval // timedelta(minutes=1), 60)
+    return f"{hours}時間" + (f"{minutes}分" if minutes else "")
+
+
+def build_message(windows: list[SpawnWindow], now: datetime) -> str:
+    """Discord の見出しと等幅の時刻で、朝から翌朝までの天候をまとめる。"""
+    day = now.astimezone(JST)
+    counts = Counter(w.nm for w in windows)
+    confirmed = _interval_label(CONFIRMED_INTERVAL)
+    likely = _interval_label(LIKELY_INTERVAL)
     lines = [
-        f"◆本日のパゴスNM沸き情報：AM{_fmt(DAY_START)}～翌AM{_fmt(DAY_END)}まで",
-        f"AM{DAY_START.hour}時を起点として、データを取得しています。",
-        "\U0001f7e2…前回から2時間確定で経過しており、沸かせをすれば確実に沸く時間帯",
-        "\U0001f7e1…前回から1時間54分以上経過しており、沸かせをすれば沸く可能性が極めて高い時間帯",
-        "---",
+        f"## 🧊 パゴス NM予報 ｜ {_date_label(day)}",
+        "　".join(f"**{nm.weather}・{nm.name}** {counts[nm]}枠" for nm in NM_BY_WEATHER.values()),
+        f"-# {DAY_START:%H:%M}〜翌{DAY_START:%H:%M} JST ｜ 同じNMの前回候補からの経過（初回は{DAY_START:%H:%M}から）",
+        f"{SpawnStatus.CONFIRMED.value} {confirmed}以上　{SpawnStatus.LIKELY.value} {likely}〜{confirmed}未満　"
+        f"{SpawnStatus.WEATHER_ONLY.value} 天候のみ",
     ]
-    lines += [f"{w.nm.label}｜{w.symbol} {w.start:%Y/%m/%d %H:%M:%S}" for w in windows]
-    lines.append("---")
+    if not windows:
+        lines.append("この日の霧・吹雪はありません。")
+
+    previous = None
+    for window in windows:
+        start = window.start
+        if start.date() != day.date():
+            heading = f"翌日 ｜ {_date_label(start)}"
+        elif start.hour >= 18:
+            heading = "夜 ｜ 18:00〜"
+        elif start.hour >= 12:
+            heading = "昼 ｜ 12:00〜"
+        else:
+            heading = f"朝 ｜ {DAY_START:%H:%M}〜"
+        if heading != previous:
+            lines.append(f"### {heading}")
+            previous = heading
+
+        ongoing = start.date() == day.date() and start.time() < DAY_START
+        period = f"{start:%H:%M:%S}–{window.end:%H:%M:%S}"
+        lines.append(f"{window.status.value} `{period}` {window.nm.name}" + ("（継続）" if ongoing else ""))
     return "\n".join(lines)
-
-
-def _fmt(moment: time) -> str:
-    """メッセージ内の時刻表記（時は 0 埋めしない）。"""
-    return f"{moment.hour}:{moment.minute:02d}"
 
 
 def _needs_alarm(moment: time) -> bool:
@@ -184,7 +222,7 @@ def build_macro(windows: list[SpawnWindow]) -> str:
     for window in windows:
         if len(lines) > MAX_ALARM_LINES:
             break
-        if _needs_alarm(window.start.time()):
+        if window.is_candidate and _needs_alarm(window.start.time()):
             lines.append(
                 f'/alarm "{window.nm.name}" lt {window.start:%H%M} {ALARM_LEAD_MINUTES}'
             )
@@ -194,7 +232,7 @@ def build_macro(windows: list[SpawnWindow]) -> str:
 def build_report(now: datetime) -> tuple[str, str]:
     """通知メッセージとマクロの組を返す。"""
     windows = find_spawn_windows(now)
-    return build_message(windows), build_macro(windows)
+    return build_message(windows, now), build_macro(windows)
 
 
 # --------------------------------------------------------------------------
